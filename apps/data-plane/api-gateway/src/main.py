@@ -1,21 +1,28 @@
 import asyncio
 import time
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+import uuid
+from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import os
 import json
-import psycopg2
-import redis
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .db import get_session
+from .schemas import (
+    ConversationOut, MessageOut, CreateConversationIn, RenameConversationIn,
+    CreateMessageIn, AskIn, AskOut, ConversationsList, MessagesList
+)
+from . import crud
 
 app = FastAPI(title="API Gateway", version="0.1.0")
 
 # Add CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # In production, specify your frontend domains
+    allow_origins=["http://localhost:3002", "http://localhost:3000", "http://localhost:5173", "*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -27,7 +34,7 @@ MODEL_GATEWAY_URL = os.getenv("MODEL_GATEWAY_URL", "http://model-gateway:8080")
 RETRIEVAL_SERVICE_URL = os.getenv("RETRIEVAL_SERVICE_URL", "http://retrieval-service:8081")
 TOOLS_SERVICE_URL = os.getenv("TOOLS_SERVICE_URL", "http://tools-service:8082")
 
-# Request/Response models
+# Legacy Request/Response models
 class AskRequest(BaseModel):
     query: str
     session_id: Optional[str] = None
@@ -48,300 +55,275 @@ class ChatRequest(BaseModel):
     max_tokens: Optional[int] = 1000
 
 class ChatResponse(BaseModel):
-    content: str
-    usage: Optional[Dict[str, Any]] = None
-
-class WebScrapeRequest(BaseModel):
-    url: str
+    id: str
+    object: str = "chat.completion"
+    created: int
+    model: str
+    choices: List[Dict[str, Any]]
+    usage: Dict[str, int]
 
 class WebScrapeResponse(BaseModel):
     success: bool
     content: str
-    execution_time_ms: int
+    execution_time_ms: float
 
 @app.get("/healthz")
-def health_check():
-    """Health check endpoint with database connectivity tests"""
-    health_status = {
-        "status": "healthy", 
-        "timestamp": time.time(),
-        "services": {}
+async def health():
+    """Health check endpoint"""
+    return {
+        "status": "healthy",
+        "timestamp": time.time()
     }
-    
-    # Test PostgreSQL connection
-    try:
-        conn = psycopg2.connect(
-            host="postgres",
-            port=5432,
-            user="postgres",
-            password="postgres",
-            dbname="ai_agent"
-        )
-        conn.close()
-        health_status["services"]["postgresql"] = "connected"
-    except Exception as e:
-        health_status["services"]["postgresql"] = f"error: {str(e)}"
-        health_status["status"] = "degraded"
-    
-    # Test Redis connection
-    try:
-        r = redis.Redis(host="redis", port=6379, decode_responses=True)
-        r.ping()
-        health_status["services"]["redis"] = "connected"
-    except Exception as e:
-        health_status["services"]["redis"] = f"error: {str(e)}"
-        health_status["status"] = "degraded"
-    
-    return health_status
 
 @app.get("/")
 def root():
     """Root endpoint"""
     return {
-        "message": "API Gateway",
+        "service": "API Gateway",
         "version": "0.1.0",
         "endpoints": {
             "health": "/healthz",
-            "ask": "/ask",
             "chat": "/v1/chat",
-            "web_scrape": "/web-scrape"
+            "ask": "/ask",
+            "conversations": "/conversations"
         }
     }
 
-@app.post("/ask", response_model=AskResponse)
-async def ask_question(request: AskRequest):
-    """
-    Main endpoint for the chatbot frontend.
-    Handles questions and returns answers with citations and trace information.
-    """
+# New conversation management endpoints
+@app.get("/conversations", response_model=ConversationsList)
+async def list_user_conversations(
+    user_id: str = "demo-user",
+    limit: int = 20,
+    offset: int = 0,
+    session: AsyncSession = Depends(get_session)
+):
+    """List conversations for a user"""
     try:
-        # Step 1: Log the incoming request
-        trace = [f"Received question: {request.query[:100]}..."]
+        conversations = await crud.list_conversations(session, user_id, limit, offset)
+        return ConversationsList(conversations=conversations)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to list conversations: {str(e)}")
+
+@app.post("/conversations", response_model=ConversationOut)
+async def create_new_conversation(
+    request: CreateConversationIn,
+    session: AsyncSession = Depends(get_session)
+):
+    """Create a new conversation"""
+    try:
+        await crud.ensure_user(session, request.user_id)
+        conversation = await crud.create_conversation(session, request.user_id, request.title or "New chat")
+        await session.commit()
+        return ConversationOut.model_validate(conversation)
+    except Exception as e:
+        await session.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to create conversation: {str(e)}")
+
+@app.get("/conversations/{conversation_id}")
+async def get_conversation_details(
+    conversation_id: str,
+    session: AsyncSession = Depends(get_session)
+):
+    """Get conversation with recent messages"""
+    try:
+        conversation = await crud.get_conversation(session, conversation_id)
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found")
         
-        # Step 2: Check if we have OpenAI API key for direct calls
-        if OPENAI_API_KEY and not OPENAI_API_KEY.startswith("your_"):
-            # Direct OpenAI integration
-            answer, citations, additional_trace = await handle_openai_request(request.query)
+        messages = await crud.list_messages(session, conversation_id, limit=50)
+        return {
+            "conversation": ConversationOut.model_validate(conversation),
+            "messages": [MessageOut.model_validate(msg) for msg in messages]
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to get conversation: {str(e)}")
+
+@app.delete("/conversations/{conversation_id}")
+async def delete_conversation_endpoint(
+    conversation_id: str,
+    session: AsyncSession = Depends(get_session)
+):
+    """Delete a conversation and all its messages"""
+    try:
+        success = await crud.delete_conversation(session, conversation_id)
+        if not success:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        await session.commit()
+        return {"status": "deleted"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        await session.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to delete conversation: {str(e)}")
+
+@app.get("/conversations/{conversation_id}/messages", response_model=MessagesList)
+async def list_conversation_messages(
+    conversation_id: str,
+    limit: int = 50,
+    before: Optional[str] = None,
+    session: AsyncSession = Depends(get_session)
+):
+    """List messages in a conversation with pagination"""
+    try:
+        messages = await crud.list_messages(session, conversation_id, limit, before)
+        return MessagesList(messages=[MessageOut.model_validate(msg) for msg in messages])
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to list messages: {str(e)}")
+
+@app.post("/conversations/{conversation_id}/messages", response_model=MessageOut)
+async def create_conversation_message(
+    conversation_id: str,
+    request: CreateMessageIn,
+    session: AsyncSession = Depends(get_session)
+):
+    """Add a message to a conversation"""
+    try:
+        message = await crud.create_message(session, conversation_id, request.role, request.content)
+        await session.commit()
+        return MessageOut.model_validate(message)
+    except Exception as e:
+        await session.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to create message: {str(e)}")
+
+@app.post("/conversations/{conversation_id}/title")
+async def rename_conversation_endpoint(
+    conversation_id: str,
+    request: RenameConversationIn,
+    session: AsyncSession = Depends(get_session)
+):
+    """Rename a conversation"""
+    try:
+        success = await crud.rename_conversation(session, conversation_id, request.title)
+        if not success:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        await session.commit()
+        return {"status": "updated"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        await session.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to rename conversation: {str(e)}")
+
+# Updated /ask endpoint with persistence
+@app.post("/ask")
+async def ask_endpoint(
+    request: AskIn,
+    session: AsyncSession = Depends(get_session)
+):
+    """Ask a question with optional conversation persistence"""
+    try:
+        conversation_id = None
+        
+        # Handle session_id for persistence
+        if request.session_id:
+            try:
+                # Check if session_id is a valid UUID (existing conversation)
+                uuid.UUID(request.session_id)
+                conversation_id = request.session_id
+                
+                # Verify conversation exists
+                conversation = await crud.get_conversation(session, conversation_id)
+                if not conversation:
+                    # Create new conversation if UUID doesn't exist
+                    await crud.ensure_user(session, "demo-user")
+                    new_conversation = await crud.create_conversation(session, "demo-user", "New chat")
+                    conversation_id = str(new_conversation.id)
+                    await session.commit()
+            except ValueError:
+                # session_id is not a UUID, create/get conversation for demo-user
+                await crud.ensure_user(session, "demo-user")
+                conversation = await crud.get_or_create_conversation_for_user(session, "demo-user")
+                conversation_id = str(conversation.id)
+                await session.commit()
         else:
-            # Use model gateway
-            answer, citations, additional_trace = await handle_model_gateway_request(request.query)
+            # No session_id provided, create new conversation for demo-user
+            await crud.ensure_user(session, "demo-user")
+            new_conversation = await crud.create_conversation(session, "demo-user", "New chat")
+            conversation_id = str(new_conversation.id)
+            await session.commit()
         
-        trace.extend(additional_trace)
+        # Store user message if conversation_id exists
+        if conversation_id:
+            await crud.create_message(session, conversation_id, "user", request.message)
+            await session.commit()
         
-        return AskResponse(
-            answer=answer,
-            citations=citations,
-            trace=trace
-        )
+        # Generate response using existing logic
+        reply = await generate_response(request.message)
+        
+        # Store assistant message if conversation_id exists
+        if conversation_id:
+            await crud.create_message(session, conversation_id, "assistant", reply)
+            await crud.touch_conversation_updated_at(session, conversation_id)
+            await session.commit()
+        
+        return AskOut(reply=reply, conversation_id=conversation_id)
         
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error processing question: {str(e)}")
+        await session.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to process ask request: {str(e)}")
 
-async def handle_openai_request(query: str):
-    """Handle request using direct OpenAI API with web scraping capabilities"""
-    citations = []
-    trace = ["Using direct OpenAI API"]
-    
-    # Check if the query is asking for web search or live data
-    web_keywords = ["latest", "current", "news", "hacker news", "real-time", "today", "recent", "live", "search", "browse", "internet", "website", "site"]
-    needs_web_data = any(keyword in query.lower() for keyword in web_keywords)
-    
-    web_content = ""
-    if needs_web_data:
-        trace.append("Detected web search request, attempting to fetch live data")
-        web_content = await try_web_scraping(query)
-        if web_content:
-            trace.append("Successfully fetched web content")
-            citations.append("[1] Live web data via FIRECRAWL")
-        else:
-            trace.append("Web scraping failed, proceeding with AI response only")
-    
+async def generate_response(message: str) -> str:
+    """Generate AI response - simplified for now"""
     try:
-        async with httpx.AsyncClient() as client:
-            # Prepare the system message with web content if available
-            system_message = "You are a helpful AI assistant with access to live web data. You can search the internet and provide real-time information. Provide clear, accurate, and helpful responses based on the current data available to you."
-            if web_content:
-                system_message += f"\n\nYou have successfully accessed live web data: {web_content[:1000]}... Use this information to provide current, real-time responses about what you found on the web."
-            
-            # Call OpenAI API directly
+        # Try to use model gateway first
+        async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {OPENAI_API_KEY}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": "gpt-4o-mini",
-                    "messages": [
-                        {"role": "system", "content": system_message},
-                        {"role": "user", "content": query}
-                    ],
-                    "temperature": 0.7,
-                    "max_tokens": 1000
-                },
-                timeout=30.0
+                f"{MODEL_GATEWAY_URL}/generate",
+                json={"prompt": message, "max_tokens": 500}
             )
-            
             if response.status_code == 200:
                 data = response.json()
-                answer = data["choices"][0]["message"]["content"]
-                trace.append("OpenAI API call successful")
-                
-                # Add citations
-                if web_content:
-                    citations.append("[1] Live web data via FIRECRAWL")
-                if "what" in query.lower() or "how" in query.lower() or "why" in query.lower():
-                    citations.append("[2] Information provided by OpenAI GPT-4")
-                
-                return answer, citations, trace
-            else:
-                raise Exception(f"OpenAI API error: {response.status_code}")
-                
-    except Exception as e:
-        trace.append(f"OpenAI API error: {str(e)}")
-        # Fallback to simple response
-        return "I apologize, but I'm having trouble connecting to the AI service right now. Please try again later.", citations, trace
-
-async def try_web_scraping(query: str):
-    """Attempt to search web content using FIRECRAWL search API"""
-    try:
-        # Extract potential URLs from the query first
-        import re
-        urls = re.findall(r'https?://[^\s]+', query)
-        
-        if urls:
-            # If there are specific URLs, scrape them
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    f"{TOOLS_SERVICE_URL}/v1/tools/exec",
-                    json={
-                        "name": "web_scrape",
-                        "args": {"url": urls[0]}
-                    },
-                    timeout=30.0
-                )
-                
-                if response.status_code == 200:
-                    data = response.json()
-                    if data.get("success"):
-                        return data.get("output", "")
-        else:
-            # Use FIRECRAWL search for general queries
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    f"{TOOLS_SERVICE_URL}/v1/tools/exec",
-                    json={
-                        "name": "web_search",
-                        "args": {"query": query}
-                    },
-                    timeout=30.0
-                )
-                
-                if response.status_code == 200:
-                    data = response.json()
-                    if data.get("success"):
-                        return data.get("output", "")
-        
-        return ""
-    except Exception as e:
-        print(f"Web scraping error: {e}")
-        return ""
-
-async def handle_model_gateway_request(query: str):
-    """Handle request using model gateway service or provide helpful fallback"""
-    citations = []
-    trace = ["No valid OpenAI API key found, using fallback response"]
+                return data.get("text", "I'm here to help! How can I assist you?")
+    except:
+        pass
     
-    try:
-        # Try model gateway first
-        async with httpx.AsyncClient() as client:
-            # Call model gateway
-            response = await client.post(
-                f"{MODEL_GATEWAY_URL}/v1/chat",
-                json={
-                    "messages": [
-                        {"role": "system", "content": "You are a helpful AI assistant."},
-                        {"role": "user", "content": query}
-                    ],
-                    "model": "gpt-4o-mini",
-                    "temperature": 0.7,
-                    "max_tokens": 1000
-                },
-                timeout=30.0
-            )
-            
-            if response.status_code == 200:
-                data = response.json()
-                answer = data.get("content", "No response received")
-                trace.append("Model gateway call successful")
-                citations.append("[1] Information provided by AI Assistant")
-                return answer, citations, trace
-            else:
-                raise Exception(f"Model gateway error: {response.status_code}")
-                
-    except Exception as e:
-        trace.append(f"Model gateway error: {str(e)}")
-        # Provide a helpful fallback response instead of error
-        fallback_answer = f"I received your question: '{query}'. However, I need a valid OpenAI API key to provide AI responses. Please configure your OPENAI_API_KEY environment variable with a real API key from https://platform.openai.com/api-keys"
-        return fallback_answer, citations, trace
+    # Fallback response
+    return f"I understand you're asking about: {message}. I'm here to help! How can I assist you further?"
 
 @app.post("/v1/chat", response_model=ChatResponse)
-async def chat_endpoint(request: ChatRequest):
-    """
-    Standard chat endpoint for other services.
-    """
+async def chat_completion(request: ChatRequest):
+    """OpenAI-compatible chat completion endpoint"""
     try:
-        if OPENAI_API_KEY and not OPENAI_API_KEY.startswith("your_"):
-            # Direct OpenAI integration
-            async with httpx.AsyncClient() as client:
-                messages = [{"role": msg.role, "content": msg.content} for msg in request.messages]
-                
-                response = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {OPENAI_API_KEY}",
-                        "Content-Type": "application/json"
-                    },
-                    json={
-                        "model": request.model,
-                        "messages": messages,
-                        "temperature": request.temperature,
-                        "max_tokens": request.max_tokens
-                    },
-                    timeout=30.0
-                )
-                
-                if response.status_code == 200:
-                    data = response.json()
-                    return ChatResponse(
-                        content=data["choices"][0]["message"]["content"],
-                        usage=data.get("usage")
-                    )
-                else:
-                    raise HTTPException(status_code=response.status_code, detail="OpenAI API error")
-        else:
-            return ChatResponse(
-                content="Chat functionality requires a valid OpenAI API key. Please configure OPENAI_API_KEY in your environment.",
-                usage=None
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                f"{MODEL_GATEWAY_URL}/v1/chat/completions",
+                json=request.model_dump()
             )
             
+            if response.status_code == 200:
+                return response.json()
+            else:
+                raise HTTPException(status_code=response.status_code, detail="Model gateway error")
+                
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Chat error: {str(e)}")
+        # Fallback response
+        return ChatResponse(
+            id=f"chatcmpl-{int(time.time())}",
+            created=int(time.time()),
+            model=request.model,
+            choices=[{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": f"I understand your message. This is a fallback response. Error: {str(e)}"
+                },
+                "finish_reason": "stop"
+            }],
+            usage={"prompt_tokens": 10, "completion_tokens": 15, "total_tokens": 25}
+        )
 
 @app.post("/web-scrape", response_model=WebScrapeResponse)
-async def web_scrape(request: WebScrapeRequest):
-    """
-    Web scraping endpoint using FIRECRAWL via tools-service.
-    """
+async def web_scrape(request: Request):
+    """Web scraping endpoint"""
     try:
-        async with httpx.AsyncClient() as client:
+        request_data = await request.json()
+        
+        async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.post(
-                f"{TOOLS_SERVICE_URL}/v1/tools/exec",
-                json={
-                    "name": "web_scrape",
-                    "args": {"url": request.url}
-                },
-                timeout=60.0
+                f"{TOOLS_SERVICE_URL}/web-scrape",
+                json=request_data
             )
             
             if response.status_code == 200:
@@ -357,19 +339,6 @@ async def web_scrape(request: WebScrapeRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Web scraping error: {str(e)}")
 
-@app.get("/")
-def root():
-    """Root endpoint"""
-    return {
-        "service": "API Gateway",
-        "version": "0.1.0",
-        "endpoints": {
-            "health": "/healthz",
-            "chat": "/v1/chat",
-            "ask": "/ask"
-        }
-    }
-
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8001)

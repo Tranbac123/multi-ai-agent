@@ -1,15 +1,15 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send } from 'lucide-react';
+import { PaperAirplaneIcon } from '@heroicons/react/24/solid';
 
-const ChatInput = ({ onSend, isLoading }) => {
-  const [message, setMessage] = useState('');
+export function ChatInput({ onSend, disabled = false, placeholder = "Type your message..." }) {
+  const [input, setInput] = useState('');
   const textareaRef = useRef(null);
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (message.trim() && !isLoading) {
-      onSend(message.trim());
-      setMessage('');
+    if (input.trim() && !disabled) {
+      onSend(input.trim());
+      setInput('');
     }
   };
 
@@ -22,45 +22,52 @@ const ChatInput = ({ onSend, isLoading }) => {
 
   // Auto-resize textarea
   useEffect(() => {
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto';
-      textareaRef.current.style.height = `${textareaRef.current.scrollHeight}px`;
+    const textarea = textareaRef.current;
+    if (textarea) {
+      textarea.style.height = 'auto';
+      textarea.style.height = Math.min(textarea.scrollHeight, 120) + 'px';
     }
-  }, [message]);
+  }, [input]);
+
+  const isDisabled = disabled || !input.trim();
 
   return (
     <div className="border-t border-gray-200 bg-white p-4">
       <form onSubmit={handleSubmit} className="flex gap-3 items-end">
-        <div className="flex-1">
+        <div className="flex-1 relative">
           <textarea
             ref={textareaRef}
-            value={message}
-            onChange={(e) => setMessage(e.target.value)}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Ask me anything..."
-            disabled={isLoading}
-            className="w-full resize-none rounded-lg border border-gray-300 px-4 py-3 text-gray-900 placeholder-gray-500 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500 disabled:bg-gray-50 disabled:text-gray-500"
-            rows="1"
+            placeholder={placeholder}
+            disabled={disabled}
+            rows={1}
+            className="w-full px-4 py-3 border border-gray-300 rounded-lg resize-none focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent disabled:bg-gray-100 disabled:cursor-not-allowed"
             style={{ minHeight: '48px', maxHeight: '120px' }}
           />
         </div>
+        
         <button
           type="submit"
-          disabled={!message.trim() || isLoading}
-          className="flex h-12 w-12 items-center justify-center rounded-lg bg-primary-500 text-white transition-colors hover:bg-primary-600 disabled:bg-gray-300 disabled:cursor-not-allowed"
+          disabled={isDisabled}
+          className={`
+            p-3 rounded-lg transition-all duration-200 flex items-center justify-center
+            ${isDisabled 
+              ? 'bg-gray-300 cursor-not-allowed' 
+              : 'bg-blue-600 hover:bg-blue-700 active:scale-95'
+            }
+          `}
         >
-          {isLoading ? (
-            <div className="h-5 w-5 animate-spin rounded-full border-2 border-white border-t-transparent" />
-          ) : (
-            <Send className="h-5 w-5" />
-          )}
+          <PaperAirplaneIcon className={`w-5 h-5 ${isDisabled ? 'text-gray-500' : 'text-white'}`} />
         </button>
       </form>
-      <div className="mt-2 text-xs text-gray-500">
-        Press Enter to send, Shift+Enter for new line
-      </div>
+      
+      {disabled && (
+        <div className="text-center text-sm text-gray-500 mt-2">
+          Sending message...
+        </div>
+      )}
     </div>
   );
-};
-
-export default ChatInput;
+}

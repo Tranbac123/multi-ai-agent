@@ -1,0 +1,70 @@
+# Simple Docker Compose Management for Frontend + API Gateway
+
+.PHONY: help up down build logs clean status test
+
+# Default target
+help:
+	@echo "Available commands:"
+	@echo "  up       - Start frontend and API gateway services"
+	@echo "  down     - Stop and remove all services"
+	@echo "  build    - Build all services"
+	@echo "  logs     - Show logs for all services"
+	@echo "  status   - Show status of all services"
+	@echo "  test     - Test service endpoints"
+	@echo "  clean    - Clean up containers and images"
+
+# Start services
+up:
+	@echo "🚀 Starting frontend and API gateway services..."
+	docker-compose -f docker-compose-simple.yml up -d
+	@echo "✅ Services started!"
+	@echo "📱 Frontend: http://localhost:3000"
+	@echo "🔌 API Gateway: http://localhost:8000"
+	@echo "📚 API Docs: http://localhost:8000/docs"
+
+# Stop services
+down:
+	@echo "🛑 Stopping services..."
+	docker-compose -f docker-compose-simple.yml down
+	@echo "✅ Services stopped!"
+
+# Build services
+build:
+	@echo "🔨 Building services..."
+	docker-compose -f docker-compose-simple.yml build
+	@echo "✅ Build complete!"
+
+# Show logs
+logs:
+	@echo "📋 Showing logs..."
+	docker-compose -f docker-compose-simple.yml logs -f
+
+# Show status
+status:
+	@echo "📊 Service status:"
+	docker-compose -f docker-compose-simple.yml ps
+
+# Test endpoints
+test:
+	@echo "🧪 Testing service endpoints..."
+	@echo ""
+	@echo "Testing API Gateway health:"
+	@curl -s http://localhost:8000/healthz || echo "❌ API Gateway not responding"
+	@echo ""
+	@echo "Testing Frontend:"
+	@curl -s -I http://localhost:3000 | head -1 || echo "❌ Frontend not responding"
+	@echo ""
+	@echo "✅ Test complete!"
+
+# Clean up
+clean:
+	@echo "🧹 Cleaning up..."
+	docker-compose -f docker-compose-simple.yml down -v
+	docker system prune -f
+	@echo "✅ Cleanup complete!"
+
+# Quick start (build + up)
+start: build up
+	@echo "🎉 Quick start complete!"
+	@echo "Visit http://localhost:3000 for the frontend"
+	@echo "Visit http://localhost:8000/docs for API documentation"
